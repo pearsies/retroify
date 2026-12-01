@@ -7,7 +7,6 @@ import {
   VideoMetadata,
   ConversionProgress,
   ConvertedOutput,
-  SubtitleCue,
   VideoMetadataTags,
 } from './types/converter';
 import { VideoTranscoder } from './utils/transcoder';
@@ -28,7 +27,6 @@ import {
   Download,
   Archive,
   Music,
-  SlidersHorizontal,
 } from 'lucide-react';
 
 function formatTime(seconds: number): string {
@@ -107,9 +105,11 @@ export default function App() {
 
   // File input refs
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const replaceVideoInputRef = useRef<HTMLInputElement>(null);
   const addMoreInputRef = useRef<HTMLInputElement>(null);
   const subtitleInputRef = useRef<HTMLInputElement>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const previewVideoUrlRef = useRef<string | null>(null);
   const transcoderRef = useRef<VideoTranscoder | null>(null);
 
   const activeVideo = videoQueue.find((v) => v.id === activeVideoId) || videoQueue[0] || null;
@@ -190,19 +190,34 @@ export default function App() {
       newItems.push(meta);
     }
 
-    setVideoQueue((prev) => {
-      const merged = [...prev, ...newItems];
-      if (!activeVideoId && merged.length > 0) {
-        setActiveVideoId(merged[0].id);
-      }
-      return merged;
-    });
+    setVideoQueue((prev) => [...prev, ...newItems]);
 
     if (!activeVideoId && newItems.length > 0) {
       setActiveVideoId(newItems[0].id);
       setStartTimeInput('00:00:00');
       setEndTimeInput(formatTime(newItems[0].duration));
     }
+  };
+
+  const handleReplaceActiveVideo = async (file: File) => {
+    if (!activeVideo) {
+      await handleFilesAdded([file]);
+      return;
+    }
+    setConversionError(null);
+    setCompletedOutputs([]);
+    const replacement = await processSingleFile(file);
+    const oldUrl = activeVideo.url;
+    setVideoQueue((prev) =>
+      prev.map((v) => (v.id === activeVideo.id ? replacement : v))
+    );
+    setActiveVideoId(replacement.id);
+    setEncodingOptions(
+      replacement.encodingOptions || getDefaultEncodingOptions(selectedPreset)
+    );
+    setStartTimeInput('00:00:00');
+    setEndTimeInput(formatTime(replacement.duration));
+    URL.revokeObjectURL(oldUrl);
   };
 
   // Sync selected video settings when switching active video in queue
@@ -262,6 +277,16 @@ export default function App() {
     }
   };
 
+  // Persist advanced settings edits to the active queued video
+  const handleEncodingOptionsChange = (updated: EncodingOptions) => {
+    setEncodingOptions(updated);
+    if (activeVideoId) {
+      setVideoQueue((prev) =>
+        prev.map((v) => (v.id === activeVideoId ? { ...v, encodingOptions: updated } : v))
+      );
+    }
+  };
+
   // Timeline scrubber change
   const handleScrubberChange = (start: number, end: number) => {
     setEncodingOptions((prev) => ({ ...prev, startTime: start, endTime: end }));
@@ -288,16 +313,18 @@ export default function App() {
 
   // Seek video thumbnail on scrub
   const handleScrubberSeek = (time: number) => {
-    if (!previewVideoRef.current && activeVideo?.url) {
+    if (!activeVideo?.url) return;
+    if (!previewVideoRef.current || previewVideoUrlRef.current !== activeVideo.url) {
       const v = document.createElement('video');
       v.src = activeVideo.url;
       v.muted = true;
       v.playsInline = true;
       previewVideoRef.current = v;
+      previewVideoUrlRef.current = activeVideo.url;
     }
+    const targetVideoId = activeVideo.id;
     const v = previewVideoRef.current;
     if (v && v.src) {
-      v.currentTime = time;
       v.onseeked = () => {
         try {
           const canvas = document.createElement('canvas');
@@ -309,7 +336,7 @@ export default function App() {
             const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
             setVideoQueue((prev) =>
               prev.map((item) =>
-                item.id === activeVideoId ? { ...item, thumbnailUrl: dataUrl } : item
+                item.id === targetVideoId ? { ...item, thumbnailUrl: dataUrl } : item
               )
             );
           }
@@ -317,6 +344,7 @@ export default function App() {
           // ignore seek render
         }
       };
+      v.currentTime = time;
     }
   };
 
@@ -448,13 +476,15 @@ export default function App() {
   // Remove single video from queue
   const handleRemoveFromQueue = (id: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
-    setVideoQueue((prev) => {
-      const filtered = prev.filter((v) => v.id !== id);
-      if (activeVideoId === id) {
-        setActiveVideoId(filtered.length > 0 ? filtered[0].id : null);
-      }
-      return filtered;
-    });
+    const target = videoQueue.find((v) => v.id === id);
+    const filtered = videoQueue.filter((v) => v.id !== id);
+    setVideoQueue(filtered);
+    if (activeVideoId === id) {
+      setActiveVideoId(filtered.length > 0 ? filtered[0].id : null);
+    }
+    if (target?.url) {
+      URL.revokeObjectURL(target.url);
+    }
   };
 
   // Start conversion (supports both single item and entire batch queue)
@@ -569,15 +599,32 @@ export default function App() {
       <input
         type="file"
         ref={fileInputRef}
-        onChange={(e) => e.target.files && handleFilesAdded(e.target.files)}
+        onChange={(e) => {
+          if (e.target.files) handleFilesAdded(e.target.files);
+          e.target.value = '';
+        }}
         accept="video/*,.mkv,.webm"
         multiple
         className="hidden"
       />
       <input
         type="file"
+        ref={replaceVideoInputRef}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) handleReplaceActiveVideo(file);
+          e.target.value = '';
+        }}
+        accept="video/*,.mkv,.webm"
+        className="hidden"
+      />
+      <input
+        type="file"
         ref={addMoreInputRef}
-        onChange={(e) => e.target.files && handleFilesAdded(e.target.files)}
+        onChange={(e) => {
+          if (e.target.files) handleFilesAdded(e.target.files);
+          e.target.value = '';
+        }}
         accept="video/*,.mkv,.webm"
         multiple
         className="hidden"
@@ -728,7 +775,7 @@ export default function App() {
                 {/* Action Links: Change video + Subtitle attach */}
                 <div className="mt-1 flex flex-wrap items-center gap-3 text-xs font-light">
                   <button
-                    onClick={() => fileInputRef.current?.click()}
+                    onClick={() => replaceVideoInputRef.current?.click()}
                     className="text-[#444] dark:text-[#999999] hover:text-[#111] dark:hover:text-[#ffffff] underline underline-offset-2 cursor-pointer transition-colors"
                   >
                     change video
@@ -906,7 +953,7 @@ export default function App() {
                     {showAdvanced && (
                       <EncodingControls
                         options={encodingOptions}
-                        onChange={setEncodingOptions}
+                        onChange={handleEncodingOptionsChange}
                         preset={selectedPreset}
                         onResetToPreset={handleResetToPresetDefaults}
                       />

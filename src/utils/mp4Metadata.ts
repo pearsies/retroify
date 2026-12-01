@@ -18,6 +18,16 @@ function createDataBox(typeCode: number, payload: Uint8Array): Uint8Array {
 }
 
 /**
+ * Writes a 4-byte Latin-1/ASCII FourCC (e.g. ©nam -> [0xa9, 0x6e, 0x61, 0x6d]).
+ * Using TextEncoder would encode 0xa9 as 2 UTF-8 bytes and corrupt the atom header.
+ */
+function writeFourCC(buf: Uint8Array, offset: number, fourCC: string): void {
+  for (let i = 0; i < 4; i++) {
+    buf[offset + i] = fourCC.charCodeAt(i) & 0xff;
+  }
+}
+
+/**
  * Builds an MP4 item list tag box (e.g. ©nam, ©ART, ©alb, ©day)
  */
 function createStringTagBox(tagFourCC: string, text: string): Uint8Array {
@@ -28,7 +38,7 @@ function createStringTagBox(tagFourCC: string, text: string): Uint8Array {
   const buf = new Uint8Array(size);
   const v = new DataView(buf.buffer);
   v.setUint32(0, size);
-  buf.set(enc.encode(tagFourCC), 4);
+  writeFourCC(buf, 4, tagFourCC);
   buf.set(dataBox, 8);
   return buf;
 }
@@ -199,10 +209,11 @@ export async function injectMp4Metadata(
     const v = new DataView(rawBuf.buffer);
     const enc = new TextDecoder();
 
-    // Find moov box in top-level atoms
+    // Find moov and mdat boxes in top-level atoms
     let offset = 0;
     let moovStart = -1;
     let moovSize = 0;
+    let mdatStart = -1;
 
     while (offset < rawBuf.length - 8) {
       let size = v.getUint32(offset);
@@ -217,10 +228,13 @@ export async function injectMp4Metadata(
         size = rawBuf.length - offset;
       }
 
+      if (size < 8) break;
+
       if (fourCC === 'moov') {
         moovStart = offset;
         moovSize = size;
-        break;
+      } else if (fourCC === 'mdat' && mdatStart === -1) {
+        mdatStart = offset;
       }
 
       offset += size;
@@ -247,8 +261,10 @@ export async function injectMp4Metadata(
     const moovView = new DataView(newMoovBytes.buffer);
     moovView.setUint32(0, newMoovSize);
 
-    // Shift chunk offsets in stco / co64 by the udtaBox delta
-    shiftChunkOffsets(newMoovBytes, udtaBox.length);
+    // Only shift chunk offsets if mdat comes after moov (fast-start layout)
+    if (mdatStart === -1 || mdatStart > moovStart) {
+      shiftChunkOffsets(newMoovBytes, udtaBox.length);
+    }
 
     // Construct final MP4 file buffer
     const beforeMoov = rawBuf.subarray(0, moovStart);
